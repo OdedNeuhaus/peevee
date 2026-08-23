@@ -129,6 +129,53 @@ func TestUnreportedIsCountedSeparatelyFromUnmounted(t *testing.T) {
 
 // Inode exhaustion fails writes just like a full disk, so it must raise
 // severity on its own even when there is plenty of space.
+// Finding 2. A cluster that fails to scrape contributes no volumes, so every
+// claim it owns looks deleted. Pruning their history threw away ~90 minutes of
+// trend over one transient API error, and the projections that need three
+// points did not come back for minutes afterwards.
+func TestFailedClusterKeepsItsHistory(t *testing.T) {
+	st := New()
+	now := time.Now()
+
+	for i := 0; i < 3; i++ {
+		st.Put(model.Snapshot{GeneratedAt: now.Add(time.Duration(i) * time.Minute), Volumes: []model.Volume{
+			vol("a", "db", int64(100+i), 1000, false, "n1"),
+		}})
+	}
+	if got := len(st.history["c1/a/db"]); got != 3 {
+		t.Fatalf("history = %d points, want 3", got)
+	}
+
+	// The cluster is unreachable this cycle: no volumes, an entry in Errors.
+	st.Put(model.Snapshot{
+		GeneratedAt: now.Add(3 * time.Minute),
+		Volumes:     nil,
+		Errors:      map[string]string{"c1": "Get \"https://api\": connection refused"},
+	})
+
+	if got := len(st.history["c1/a/db"]); got != 3 {
+		t.Errorf("history = %d points after a failed scrape, want the 3 we had", got)
+	}
+}
+
+// The pruning it replaced still has to happen, or a churn-heavy cluster leaks
+// memory one deleted claim at a time.
+func TestHistoryStillPrunedWhenTheClusterIsHealthy(t *testing.T) {
+	st := New()
+	now := time.Now()
+
+	st.Put(model.Snapshot{GeneratedAt: now, Volumes: []model.Volume{
+		vol("a", "db", 100, 1000, false, "n1"),
+	}})
+	st.Put(model.Snapshot{GeneratedAt: now.Add(time.Minute), Volumes: []model.Volume{
+		vol("a", "other", 100, 1000, false, "n1"),
+	}})
+
+	if _, ok := st.history["c1/a/db"]; ok {
+		t.Error("history kept for a claim that is gone from a cluster that scraped fine")
+	}
+}
+
 func TestInodeExhaustionRaisesSeverity(t *testing.T) {
 	st := New()
 	st.Put(model.Snapshot{GeneratedAt: time.Now(), Volumes: []model.Volume{{

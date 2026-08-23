@@ -175,10 +175,17 @@ func (c *Collector) collectCluster(ctx context.Context, cl *cluster.Cluster, hea
 		}
 		out = append(out, v)
 	}
-	annotateSilentDrivers(out)
+	annotateSilentDrivers(out, mounts, time.Now())
 	health.PVCsTotal = len(out)
 	return out, nil
 }
+
+// settleTime is how long a mount must have existed before its silence means
+// anything. Kubelet refreshes volume statistics once per volumeStatsAggPeriod,
+// which defaults to one minute, so a freshly mounted claim has no sample yet no
+// matter how healthy its driver is. Two periods leaves room for a scrape that
+// lands just before the refresh.
+const settleTime = 2 * time.Minute
 
 // annotateSilentDrivers looks for provisioners that reported nothing at all in
 // this cluster. One claim with no statistics says little; every claim from one
@@ -186,11 +193,24 @@ func (c *Collector) collectCluster(ctx context.Context, cl *cluster.Cluster, hea
 // is the driver not advertising GET_VOLUME_STATS. Deriving it from the data
 // keeps peevee free of per-driver knowledge and catches hostPath and Trident
 // the same way it catches PowerFlex.
-func annotateSilentDrivers(vols []model.Volume) {
-	type tally struct{ reporting, silent int }
+//
+// The verdict is deliberately hard to reach. Naming a driver is a confident
+// claim about someone else's software, so anything that could explain the
+// silence innocently — a mount too young to have been sampled, or a claim on a
+// node we never got an answer from — counts as unknown and withholds it.
+func annotateSilentDrivers(vols []model.Volume, mounts map[string]mountInfo, now time.Time) {
+	type tally struct{ reporting, silent, unknown int }
 	byProvisioner := map[string]*tally{}
 
-	for _, v := range vols {
+	settled := func(v *model.Volume) bool {
+		m, ok := mounts[v.Namespace+"/"+v.Name]
+		// No start time means we cannot tell how old the mount is, so we do not
+		// get to use it as evidence.
+		return ok && !m.since.IsZero() && now.Sub(m.since) >= settleTime
+	}
+
+	for i := range vols {
+		v := &vols[i]
 		if v.Provisioner == "" {
 			continue
 		}
@@ -202,23 +222,31 @@ func annotateSilentDrivers(vols []model.Volume) {
 		switch {
 		case v.HasStats:
 			t.reporting++
-		case v.Status == model.StatusUnreported:
+		case v.Status == model.StatusError:
+			// We never heard from its node. That is not the driver's silence.
+			t.unknown++
+		case v.Status == model.StatusUnreported && settled(v):
 			t.silent++
+		case v.Status == model.StatusUnreported:
+			t.unknown++
 		}
 	}
 
 	for i := range vols {
 		v := &vols[i]
-		if v.Status != model.StatusUnreported {
+		if v.Status != model.StatusUnreported || !settled(v) {
 			continue
 		}
 		t := byProvisioner[v.Provisioner]
-		if t == nil || t.reporting > 0 {
+		// Any claim we could not judge leaves the driver innocent: a provisioner
+		// whose reporting claims all sit on unreachable nodes would otherwise be
+		// convicted on whatever few claims remained visible.
+		if t == nil || t.reporting > 0 || t.unknown > 0 {
 			continue
 		}
 		v.Message = fmt.Sprintf(
-			"no claim provisioned by %s reports statistics in this cluster (%d of %d); the driver most likely does not advertise the CSI GET_VOLUME_STATS capability",
-			v.Provisioner, t.reporting, t.reporting+t.silent)
+			"no claim provisioned by %s reports statistics in this cluster (none of %d, all mounted over %s ago); the driver most likely does not advertise the CSI GET_VOLUME_STATS capability",
+			v.Provisioner, t.silent, settleTime)
 	}
 }
 
@@ -290,9 +318,19 @@ func (c *Collector) buildVolume(
 		// A claim whose node we never managed to ask is not an orphan. Calling
 		// it "unmounted" hides a denied nodes/proxy call behind a status that
 		// reads as a storage problem, so name the node and the reason.
-		if reason, failed := scrape.failed[v.Node]; v.Node != "" && failed {
+		//
+		// "unreported" below promises the node answered, so anything short of a
+		// recorded answer has to land here: a node that failed, and equally a
+		// node that was never reached at all.
+		if v.Node != "" && !scrape.answered[v.Node] {
 			v.Status = model.StatusError
-			v.Message = fmt.Sprintf("node %s could not be scraped: %s", v.Node, reason)
+			if reason, failed := scrape.failed[v.Node]; failed {
+				v.Message = fmt.Sprintf("node %s could not be scraped: %s", v.Node, reason)
+			} else {
+				v.Message = fmt.Sprintf(
+					"node %s was not scraped before the collection deadline, so nothing is known about this claim",
+					v.Node)
+			}
 			return v
 		}
 		if len(v.Pods) == 0 {
@@ -369,6 +407,12 @@ type volumeSample struct {
 // denied nodes/proxy call or a node that is down.
 type scrapeResult struct {
 	samples map[string]volumeSample
+	// answered is the set of nodes whose kubelet returned a summary. A node in
+	// neither answered nor failed was never asked at all — the collection
+	// deadline passed while it sat in the queue, or it vanished from the node
+	// list while its pods were still there. Claims on it know nothing, which is
+	// a different statement from "the driver reported nothing".
+	answered map[string]bool
 	// failed maps node name to why it could not be scraped.
 	failed  map[string]string
 	scraped int
@@ -379,7 +423,11 @@ type scrapeResult struct {
 func (c *Collector) scrapeNodes(ctx context.Context, cl *cluster.Cluster, nodes []corev1.Node, wanted map[string]bool) scrapeResult {
 	var (
 		mu  sync.Mutex
-		res = scrapeResult{samples: map[string]volumeSample{}, failed: map[string]string{}}
+		res = scrapeResult{
+			samples:  map[string]volumeSample{},
+			answered: map[string]bool{},
+			failed:   map[string]string{},
+		}
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, c.cfg.Collector.NodeConcurrency)
 	)
@@ -420,6 +468,7 @@ func (c *Collector) scrapeNodes(ctx context.Context, cl *cluster.Cluster, nodes 
 
 			mu.Lock()
 			defer mu.Unlock()
+			res.answered[nodeName] = true
 			res.scraped++
 			for key, s := range samples {
 				// A ReadWriteMany volume is reported by every node that mounts
@@ -520,14 +569,23 @@ type mountInfo struct {
 	pods     []string
 	node     string
 	workload string
+	// since is the start time of the longest-running pod holding this claim.
+	// Kubelet only publishes volume statistics once per volumeStatsAggPeriod,
+	// so a mount younger than that has no sample yet for entirely innocent
+	// reasons, and must not be read as evidence about the driver.
+	since time.Time
 }
 
-// indexMounts maps "namespace/pvc" to the pods using it. Only pods that are
-// actually running can produce kubelet statistics.
+// indexMounts maps "namespace/pvc" to the pods using it. Only pods that can
+// actually hold a mount are counted: a Succeeded or Failed Job pod is finished
+// with the volume, and counting it would report an orphaned claim as in use.
 func indexMounts(pods []corev1.Pod) map[string]mountInfo {
 	out := map[string]mountInfo{}
 	for i := range pods {
 		pod := &pods[i]
+		if !holdsMount(pod) {
+			continue
+		}
 		for _, vol := range pod.Spec.Volumes {
 			if vol.PersistentVolumeClaim == nil {
 				continue
@@ -544,6 +602,9 @@ func indexMounts(pods []corev1.Pod) map[string]mountInfo {
 			if m.workload == "" {
 				m.workload = workloadOf(pod)
 			}
+			if st := pod.Status.StartTime; st != nil && (m.since.IsZero() || st.Time.Before(m.since)) {
+				m.since = st.Time
+			}
 			out[key] = m
 		}
 	}
@@ -552,6 +613,18 @@ func indexMounts(pods []corev1.Pod) map[string]mountInfo {
 		out[k] = m
 	}
 	return out
+}
+
+// holdsMount reports whether a pod can still have the volume mounted. A pod
+// that has run to completion — the usual shape of a Job — released it, so a
+// claim whose only consumers are finished pods is genuinely unmounted and
+// should be findable as one.
+func holdsMount(pod *corev1.Pod) bool {
+	switch pod.Status.Phase {
+	case corev1.PodSucceeded, corev1.PodFailed:
+		return false
+	}
+	return true
 }
 
 // workloadOf names the controller behind a pod, so the UI can say "prometheus"

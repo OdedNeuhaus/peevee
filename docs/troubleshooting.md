@@ -36,6 +36,7 @@ message carries the reason, and the cluster panel lists every failing node:
 | the API server has no proxy route to this kubelet | Usually a node that left the cluster between our node list and the scrape. |
 | timed out reading kubelet stats | Node under load, or `collector.timeout` too tight for the cluster. |
 | node is not Ready | Kubelet is down; its claims cannot be measured until it returns. |
+| was not scraped before the collection deadline | `collector.timeout` ran out while this node waited its turn. Raise the timeout or `nodeConcurrency`. |
 
 This is a Peevee-side or cluster-side access problem, not a storage problem.
 
@@ -47,7 +48,10 @@ cleaned up.
 
 When every claim from one provisioner in a cluster is silent while other drivers
 report normally, Peevee names the driver instead of leaving each claim to look
-individually broken:
+individually broken. The verdict is withheld unless the evidence is clean: a
+mount younger than two minutes has not had time to be sampled, and a claim on a
+node that never answered says nothing about the driver. Either one leaves the
+generic message in place.
 
 ```text
 no claim provisioned by csi-vxflexos.dellemc.com reports statistics in this

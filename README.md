@@ -153,7 +153,7 @@ The chart pulls a published multi-arch image (`linux/amd64`, `linux/arm64`);
 nothing to build:
 
 ```text
-ghcr.io/odedneuhaus/peevee:0.1.1
+ghcr.io/odedneuhaus/peevee:0.1.2
 ```
 
 ---
@@ -261,7 +261,8 @@ every field collected. `/` focuses search, `Esc` closes.
 Sorting, filtering and the totals always run over every matching claim, not the
 page you are looking at, and the CSV export is the whole match.
 
-Claims nobody mounts are reported as **`unmounted`**, claims still waiting for a
+Claims nobody mounts are reported as **`unmounted`** — a Job that has finished
+releases its claim, so it counts as unmounted, not in use. Claims still waiting for a
 volume as **`pending`**, and claims that are mounted but whose storage driver
 publishes no statistics as **`unreported`**. None is shown as `0%`, and none is
 counted in the fleet totals — a claim with no data is not an empty claim.

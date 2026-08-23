@@ -3,6 +3,7 @@ package collector
 import (
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -12,6 +13,15 @@ import (
 	"github.com/OdedNeuhaus/peevee/internal/cluster"
 	"github.com/OdedNeuhaus/peevee/internal/model"
 )
+
+// settledMounts builds mounts old enough for their silence to mean something.
+func settledMounts(keys ...string) map[string]mountInfo {
+	out := map[string]mountInfo{}
+	for _, k := range keys {
+		out[k] = mountInfo{pods: []string{"p"}, node: "node-1", since: time.Now().Add(-time.Hour)}
+	}
+	return out
+}
 
 func boundPVC(ns, name string) *corev1.PersistentVolumeClaim {
 	fs := corev1.PersistentVolumeFilesystem
@@ -35,8 +45,9 @@ func TestUnscrapableNodeIsErrorNotUnmounted(t *testing.T) {
 		"team/data": {pods: []string{"api-0"}, node: "node-1"},
 	}
 	scrape := scrapeResult{
-		samples: map[string]volumeSample{},
-		failed:  map[string]string{"node-1": "not authorised to read nodes/proxy on this cluster"},
+		samples:  map[string]volumeSample{},
+		answered: map[string]bool{},
+		failed:   map[string]string{"node-1": "not authorised to read nodes/proxy on this cluster"},
 	}
 
 	v := c.buildVolume(cl, boundPVC("team", "data"), nil, mounts, scrape, 0)
@@ -64,7 +75,11 @@ func TestMountedButUnreportedIsNotUnmounted(t *testing.T) {
 	mounts := map[string]mountInfo{
 		"team/data": {pods: []string{"api-0"}, node: "node-1"},
 	}
-	scrape := scrapeResult{samples: map[string]volumeSample{}, failed: map[string]string{}}
+	scrape := scrapeResult{
+		samples:  map[string]volumeSample{},
+		answered: map[string]bool{"node-1": true},
+		failed:   map[string]string{},
+	}
 
 	v := c.buildVolume(cl, boundPVC("team", "data"), nil, mounts, scrape, 0)
 
@@ -83,12 +98,12 @@ func TestMountedButUnreportedIsNotUnmounted(t *testing.T) {
 // cluster reports normally, is the driver — not the claims.
 func TestSilentDriverIsNamedWhenNoneOfItsClaimsReport(t *testing.T) {
 	vols := []model.Volume{
-		{Provisioner: "csi-vxflexos.dellemc.com", Status: model.StatusUnreported, Message: "generic"},
-		{Provisioner: "csi-vxflexos.dellemc.com", Status: model.StatusUnreported, Message: "generic"},
-		{Provisioner: "rancher.io/local-path", Status: model.StatusOK, HasStats: true},
+		{Namespace: "a", Name: "one", Provisioner: "csi-vxflexos.dellemc.com", Status: model.StatusUnreported, Message: "generic"},
+		{Namespace: "a", Name: "two", Provisioner: "csi-vxflexos.dellemc.com", Status: model.StatusUnreported, Message: "generic"},
+		{Namespace: "a", Name: "three", Provisioner: "rancher.io/local-path", Status: model.StatusOK, HasStats: true},
 	}
 
-	annotateSilentDrivers(vols)
+	annotateSilentDrivers(vols, settledMounts("a/one", "a/two"), time.Now())
 
 	for _, v := range vols[:2] {
 		if !strings.Contains(v.Message, "csi-vxflexos.dellemc.com") {
@@ -97,7 +112,7 @@ func TestSilentDriverIsNamedWhenNoneOfItsClaimsReport(t *testing.T) {
 		if !strings.Contains(v.Message, "GET_VOLUME_STATS") {
 			t.Errorf("message does not name the capability: %q", v.Message)
 		}
-		if !strings.Contains(v.Message, "0 of 2") {
+		if !strings.Contains(v.Message, "none of 2") {
 			t.Errorf("message does not carry the evidence: %q", v.Message)
 		}
 	}
@@ -110,11 +125,11 @@ func TestSilentDriverIsNamedWhenNoneOfItsClaimsReport(t *testing.T) {
 // the driver there would be a confident wrong answer.
 func TestDriverThatReportsElsewhereIsNotBlamed(t *testing.T) {
 	vols := []model.Volume{
-		{Provisioner: "csi.trident.netapp.io", Status: model.StatusUnreported, Message: "generic"},
-		{Provisioner: "csi.trident.netapp.io", Status: model.StatusOK, HasStats: true},
+		{Namespace: "a", Name: "one", Provisioner: "csi.trident.netapp.io", Status: model.StatusUnreported, Message: "generic"},
+		{Namespace: "a", Name: "two", Provisioner: "csi.trident.netapp.io", Status: model.StatusOK, HasStats: true},
 	}
 
-	annotateSilentDrivers(vols)
+	annotateSilentDrivers(vols, settledMounts("a/one"), time.Now())
 
 	if vols[0].Message != "generic" {
 		t.Errorf("message was replaced with a driver claim: %q", vols[0].Message)
@@ -127,8 +142,9 @@ func TestUnmountedClaimIsUnaffectedByNodeFailures(t *testing.T) {
 	c := &Collector{}
 	cl := &cluster.Cluster{Name: "prod"}
 	scrape := scrapeResult{
-		samples: map[string]volumeSample{},
-		failed:  map[string]string{"node-1": "node is not Ready"},
+		samples:  map[string]volumeSample{},
+		answered: map[string]bool{},
+		failed:   map[string]string{"node-1": "node is not Ready"},
 	}
 
 	v := c.buildVolume(cl, boundPVC("team", "idle"), nil, map[string]mountInfo{}, scrape, 0)
@@ -168,3 +184,99 @@ func TestScrapeErrorKeepsOneLine(t *testing.T) {
 type multiLineError struct{}
 
 func (*multiLineError) Error() string { return "dial tcp: lookup node-1\n\tcaused by: no such host" }
+
+// Finding 1. A node that was never asked — the collection deadline passed while
+// it sat in the queue, or it left the cluster while its pods were still listed
+// — is recorded nowhere. It must not borrow "unreported", which promises the
+// node answered, or a timeout gets reported as a broken storage driver.
+func TestNodeNeverScrapedIsErrorNotUnreported(t *testing.T) {
+	c := &Collector{}
+	cl := &cluster.Cluster{Name: "prod"}
+	mounts := map[string]mountInfo{
+		"team/data": {pods: []string{"api-0"}, node: "node-7"},
+	}
+	scrape := scrapeResult{
+		samples:  map[string]volumeSample{},
+		answered: map[string]bool{"node-1": true},
+		failed:   map[string]string{},
+	}
+
+	v := c.buildVolume(cl, boundPVC("team", "data"), nil, mounts, scrape, 0)
+
+	if v.Status != model.StatusError {
+		t.Fatalf("status = %q, want %q", v.Status, model.StatusError)
+	}
+	if !strings.Contains(v.Message, "node-7") {
+		t.Errorf("message does not name the node: %q", v.Message)
+	}
+	if strings.Contains(v.Message, "was scraped") {
+		t.Errorf("message claims the node answered when it never did: %q", v.Message)
+	}
+}
+
+// Finding 5. A claim whose only consumer is a finished Job pod is orphaned, and
+// orphaned claims are the ones costing money. Counting the completed pod as a
+// mount hid them behind a status that reads as "in use".
+func TestFinishedJobPodDoesNotHoldTheClaim(t *testing.T) {
+	pods := []corev1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "backup-1"},
+			Spec: corev1.PodSpec{
+				NodeName: "node-1",
+				Volumes: []corev1.Volume{{
+					Name: "data",
+					VolumeSource: corev1.VolumeSource{
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "archive"},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		},
+	}
+
+	if got := indexMounts(pods); len(got) != 0 {
+		t.Errorf("a Succeeded pod was counted as a mount: %+v", got)
+	}
+
+	pods[0].Status.Phase = corev1.PodRunning
+	if got := indexMounts(pods); len(got) != 1 {
+		t.Errorf("a Running pod should hold the claim, got %+v", got)
+	}
+}
+
+// Finding 6. Kubelet publishes volume statistics once a minute, so a mount made
+// seconds ago has no sample yet however healthy the driver is. Convicting on
+// that is a confident wrong answer from a single data point.
+func TestFreshMountDoesNotConvictADriver(t *testing.T) {
+	vols := []model.Volume{
+		{Namespace: "a", Name: "just-mounted", Provisioner: "csi-vxflexos.dellemc.com",
+			Status: model.StatusUnreported, Message: "generic"},
+	}
+	mounts := map[string]mountInfo{
+		"a/just-mounted": {pods: []string{"p"}, node: "n1", since: time.Now().Add(-10 * time.Second)},
+	}
+
+	annotateSilentDrivers(vols, mounts, time.Now())
+
+	if vols[0].Message != "generic" {
+		t.Errorf("a mount too young to have been sampled convicted its driver: %q", vols[0].Message)
+	}
+}
+
+// Finding 6. A driver whose reporting claims all sit on nodes we could not
+// reach would otherwise be judged on whatever handful remained visible.
+func TestDriverIsNotConvictedWhileAnyOfItsClaimsAreUnknown(t *testing.T) {
+	vols := []model.Volume{
+		{Namespace: "a", Name: "visible", Provisioner: "csi-vxflexos.dellemc.com",
+			Status: model.StatusUnreported, Message: "generic"},
+		{Namespace: "a", Name: "on-dead-node", Provisioner: "csi-vxflexos.dellemc.com",
+			Status: model.StatusError, Message: "node n2 could not be scraped: timed out"},
+	}
+	mounts := settledMounts("a/visible", "a/on-dead-node")
+
+	annotateSilentDrivers(vols, mounts, time.Now())
+
+	if vols[0].Message != "generic" {
+		t.Errorf("driver convicted while part of the fleet was unreachable: %q", vols[0].Message)
+	}
+}

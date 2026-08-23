@@ -68,8 +68,13 @@ Summing per claim multiplies one disk by the number of claims. Dedupe key is
 
 **3. `peevee_pvc_info` carries only labels stable for a claim's lifetime.**
 Anything changing — `status`, `phase` — mints a new series per transition, and
-the stale one keeps resolving for the lookback window. Status is a state set
-instead. `metrics_test.go:TestInfoCarriesOnlyStableLabels`.
+the stale one keeps resolving for the lookback window, so every `group_left`
+join against it fails with many-to-many matching. Status is a state set instead.
+`workload` and `shared_filesystem` were removed for this reason (issue #5): both
+flip whenever a scrape fails. The guard is an **allow-list** — adding a label
+means arguing for it in the test first.
+`metrics_test.go:TestInfoCarriesOnlyStableLabels`,
+`metrics_test.go:TestInfoIsIdenticalWhetherOrNotStatsArrived`.
 
 **4. The state set emits every status, including the zeros.**
 Emitting only the active one leaves the previous status stuck at 1.
@@ -109,7 +114,13 @@ revisiting this with the user.
   `display:none` for the attribute. There is a global
   `[hidden] { display: none !important; }` — do not remove it.
 - **History is in memory.** Restart loses every sparkline. Mimir is the durable
-  store.
+  store. A cluster that fails to scrape contributes no volumes, so its claims
+  look deleted — `store.Put` must not prune history for a cluster listed in
+  `snap.Errors`, or one blip costs every sparkline it owns.
+- **Naming a silent driver is a claim about someone else's software.** Kubelet
+  publishes stats once a minute, so a fresh mount is silent for innocent
+  reasons, and a claim on an unreachable node is not evidence at all. Both count
+  as unknown and withhold the verdict (`settleTime`, `annotateSilentDrivers`).
 - **Two logical clusters can point at one physical cluster** (the dev setup does
   this). The shared-filesystem dedupe is per cluster, so a shared node disk gets
   counted once per logical cluster.

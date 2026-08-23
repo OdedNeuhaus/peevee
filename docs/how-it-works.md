@@ -54,12 +54,12 @@ an empty one.
 
 | Situation | Status | Why |
 |---|---|---|
-| No running pod mounts the claim | `unmounted` | Nothing has it mounted, so nobody is measuring it |
+| No live pod mounts the claim | `unmounted` | Nothing has it mounted, so nobody is measuring it. Pods that ran to completion do not count — a finished Job released the volume |
 | Mounted, node answered, no statistics for it | `unreported` | The driver never published a measurement — see below |
 | `volumeMode: Block` | `block` | No filesystem to `statfs` |
 | Claim not bound yet | `pending` | Nothing exists to measure |
 | Sample older than `staleAfter` | `stale` | Shown with its age rather than as current |
-| Cluster or node unreachable | `error` | Recorded per cluster and per node; claims on a node we could not scrape name it and why |
+| Cluster or node unreachable, or never asked | `error` | Recorded per cluster and per node. A claim only avoids this if its node actually answered, so a scrape that ran out of time says so rather than blaming the driver |
 
 **`hostPath` PVs report nothing at all.** Kubelet has no metrics provider for
 that volume plugin, so a `hostPath` volume returns no statistics even while a

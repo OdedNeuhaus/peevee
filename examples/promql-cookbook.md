@@ -94,15 +94,23 @@ predict_linear(kubelet_volume_stats_used_bytes[6h], 4 * 24 * 3600)
 ### Volumes on a shared host filesystem
 Their percentage is of the node's disk, not of the claim's request, so exclude
 them when reporting per-claim utilisation.
+
+This used to be a `shared_filesystem` label on `peevee_pvc_info`, but that label
+was derived from live statistics and flipped to `false` on any failed scrape,
+minting a second series for the same claim and breaking every join. The test is
+the same one peevee applies internally — a filesystem materially larger than the
+claim asked for is not dedicated to it:
 ```promql
-peevee_pvc_info{shared_filesystem="true"}
+kubelet_volume_stats_capacity_bytes
+  > 1.5 * on (cluster, namespace, persistentvolumeclaim) peevee_pvc_requested_bytes
 ```
 
 ### Per-claim utilisation, excluding shared filesystems
 ```promql
 (kubelet_volume_stats_used_bytes / kubelet_volume_stats_capacity_bytes)
-  * on (cluster, namespace, persistentvolumeclaim) group_left
-    peevee_pvc_info{shared_filesystem="false"}
+  and on (cluster, namespace, persistentvolumeclaim)
+    (kubelet_volume_stats_capacity_bytes
+       <= 1.5 * on (cluster, namespace, persistentvolumeclaim) peevee_pvc_requested_bytes)
 ```
 
 ### Collection health

@@ -166,22 +166,26 @@ func Build(res store.Result, health []cluster.Health, now time.Time) []Sample {
 		// would mint a brand new series on every transition and leave the old
 		// one resolving for the whole lookback window, so a query for
 		// status="pending" would report claims that are long since bound.
+		//
+		// Two labels used to break that rule and had to go. shared_filesystem
+		// is derived from live statistics, so it flipped to false on any failed
+		// scrape; workload disappeared whenever the pods did. Each flip minted a
+		// second series for the same claim, and every group_left join against
+		// this metric then failed with many-to-many matching — including the
+		// alert that fires when a driver goes silent, at exactly the moment it
+		// was needed. Both remain available in the UI and the JSON API.
 		info := map[string]string{
 			"cluster":               v.Cluster,
 			"namespace":             v.Namespace,
 			"persistentvolumeclaim": v.Name,
 			"storageclass":          v.StorageClass,
 			"volumemode":            v.VolumeMode,
-			"shared_filesystem":     strconv.FormatBool(v.SharedFilesystem),
 		}
 		if v.Provisioner != "" {
 			info["provisioner"] = v.Provisioner
 		}
 		if v.VolumeName != "" {
 			info["volumename"] = v.VolumeName
-		}
-		if v.Workload != "" {
-			info["workload"] = v.Workload
 		}
 		out = append(out, Sample{Name: "peevee_pvc_info", Labels: info, Value: 1,
 			Help: "Metadata for a claim, always 1. Join on cluster, namespace and persistentvolumeclaim.", Type: "gauge"})

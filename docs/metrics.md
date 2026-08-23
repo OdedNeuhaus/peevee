@@ -37,7 +37,7 @@ them unchanged. Peevee adds a `cluster` label to make them fleet-wide.
 | `peevee_pvc_provisioned_bytes` | From the claim's status |
 | `peevee_pvc_growth_bytes_per_day` | Least-squares slope over retained history |
 | `peevee_pvc_days_until_full` | Straight-line projection |
-| `peevee_pvc_info` | Metadata to join on. **Stable labels only** |
+| `peevee_pvc_info` | Metadata to join on. **Stable labels only**: cluster, namespace, persistentvolumeclaim, storageclass, volumemode, provisioner, volumename |
 | `peevee_pvc_status{status=…}` | State set: 1 for the active status, 0 for the rest |
 | `peevee_cluster_up` | 1 if the API server answered |
 | `peevee_cluster_pvcs`, `peevee_cluster_nodes_scraped`, `peevee_cluster_scrape_duration_seconds` | Per-cluster health |

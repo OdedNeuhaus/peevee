@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -70,13 +71,57 @@ func TestInfoCarriesOnlyStableLabels(t *testing.T) {
 	if len(info) != 1 {
 		t.Fatalf("expected exactly one info series, got %d", len(info))
 	}
-	for _, churny := range []string{"status", "phase"} {
-		if v, ok := info[0].Labels[churny]; ok {
-			t.Errorf("info carries changing label %s=%q; it belongs in a state set", churny, v)
+	// An allow-list, not a deny-list. Naming the two labels we happened to
+	// think of let workload and shared_filesystem slip in and break every
+	// group_left join against this metric; anything new has to be argued for
+	// here first.
+	allowed := map[string]bool{
+		"cluster": true, "namespace": true, "persistentvolumeclaim": true,
+		"storageclass": true, "volumemode": true, "provisioner": true,
+		"volumename": true,
+	}
+	for label, value := range info[0].Labels {
+		if !allowed[label] {
+			t.Errorf("info carries unvetted label %s=%q; if it can change during a claim's "+
+				"life it mints a second series and breaks joins", label, value)
 		}
 	}
 	if info[0].Labels["storageclass"] != "trident-nas" {
 		t.Errorf("info lost its stable storageclass label")
+	}
+}
+
+// Finding 4. shared_filesystem is derived from live statistics and workload
+// from the pods, so both flip whenever a scrape fails. Each flip minted a
+// second info series for the same claim, and every shipped group_left join —
+// including the alert for a driver going silent — then failed with many-to-many
+// matching, precisely when it was needed.
+func TestInfoIsIdenticalWhetherOrNotStatsArrived(t *testing.T) {
+	base := model.Volume{
+		Cluster: "c1", Namespace: "ns", Name: "claim", StorageClass: "sc",
+		VolumeMode: "Filesystem", Provisioner: "csi-vxflexos.dellemc.com",
+		VolumeName: "pv-1",
+	}
+
+	measured := base
+	measured.Status = model.StatusOK
+	measured.HasStats = true
+	measured.SharedFilesystem = true
+	measured.Workload = "postgres"
+	measured.Node = "node-1"
+
+	lost := base
+	lost.Status = model.StatusError
+
+	a := find(Build(result(store.Row{Volume: measured}), nil, time.Now()), "peevee_pvc_info", nil)
+	b := find(Build(result(store.Row{Volume: lost}), nil, time.Now()), "peevee_pvc_info", nil)
+
+	if len(a) != 1 || len(b) != 1 {
+		t.Fatalf("expected one info series each, got %d and %d", len(a), len(b))
+	}
+	if !reflect.DeepEqual(a[0].Labels, b[0].Labels) {
+		t.Errorf("info series changed when the scrape failed:\n measured: %v\n lost:     %v",
+			a[0].Labels, b[0].Labels)
 	}
 }
 

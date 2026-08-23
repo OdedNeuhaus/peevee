@@ -41,6 +41,16 @@ func New() *Store {
 	}
 }
 
+// clusterOf recovers the cluster from a history key. Keys are built by
+// model.Volume.Key as cluster/namespace/name, and cluster names come from
+// kubeconfig file names, which cannot contain a separator.
+func clusterOf(key string) string {
+	if i := strings.IndexByte(key, '/'); i >= 0 {
+		return key[:i]
+	}
+	return key
+}
+
 func (s *Store) Put(snap model.Snapshot) {
 	s.mu.Lock()
 	s.snapshot = snap
@@ -58,12 +68,25 @@ func (s *Store) Put(snap model.Snapshot) {
 		}
 		s.history[key] = pts
 	}
+	// A cluster that failed to scrape contributed no volumes at all, so every
+	// one of its claims looks deleted here. Pruning them would throw away the
+	// whole cluster's trend data over a single transient API error, and the
+	// projections that need three points would not come back for minutes.
+	blind := make(map[string]struct{}, len(snap.Errors))
+	for name := range snap.Errors {
+		blind[name] = struct{}{}
+	}
+
 	// Drop history for volumes that no longer exist, so a churn-heavy cluster
 	// does not leak memory one deleted PVC at a time.
 	for key := range s.history {
-		if _, ok := seen[key]; !ok {
-			delete(s.history, key)
+		if _, ok := seen[key]; ok {
+			continue
 		}
+		if _, unreachable := blind[clusterOf(key)]; unreachable {
+			continue
+		}
+		delete(s.history, key)
 	}
 	subs := make([]chan struct{}, 0, len(s.subscribers))
 	for ch := range s.subscribers {
