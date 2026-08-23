@@ -2,8 +2,8 @@ apiVersion: v2
 name: peevee
 description: PVC usage observability across every Kubernetes cluster, with Grafana Mimir remote write.
 type: application
-version: 0.1.2
-appVersion: "0.1.2"
+version: 0.1.3
+appVersion: "0.1.3"
 keywords:
   - storage
   - pvc

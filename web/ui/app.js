@@ -99,14 +99,23 @@ function reload() {
   return loadVolumes();
 }
 
+// Requests are numbered so a slow one cannot overwrite a newer one. An SSE tick
+// and a click can be in flight together, and if the older reply lands last the
+// table shows one page while the footer describes another.
+let volumesSeq = 0;
+
 async function loadVolumes() {
+  const seq = ++volumesSeq;
   try {
     const res = await fetch(`/api/v1/volumes?${pagedQueryString()}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    state.data = await res.json();
+    const data = await res.json();
+    if (seq !== volumesSeq) return; // a newer request already answered
+    state.data = data;
     renderVolumes();
     setLive('connected', `updated ${relTime(state.data.generatedAt)}`);
   } catch (err) {
+    if (seq !== volumesSeq) return;
     setLive('error', 'update failed');
     console.error('loadVolumes', err);
   }
@@ -215,6 +224,13 @@ function renderTiles(t) {
     { label: 'Unreported', value: (t.unreported || 0).toLocaleString(),
       sub: 'mounted, but the driver reports nothing' },
   ];
+
+  // Only when there is something to say. A permanent "Errors 0" would be one
+  // more number to skip past; appearing at all is the signal.
+  if (t.error) {
+    tiles.push({ label: 'Unreadable', value: t.error.toLocaleString(), cls: 'crit',
+      sub: 'node or cluster could not be read' });
+  }
 
   $('#tiles').innerHTML = tiles.map((tile) => `
     <div class="tile ${tile.cls || ''}">
@@ -386,6 +402,18 @@ function renderFacets(facets) {
 
     const visible = items.filter((i) => !needle || i.value.toLowerCase().includes(needle));
     const list = $('.dropdown-list', dd);
+
+    // Rebuilding this on every collection re-parses a list that can hold
+    // thousands of namespaces, and takes the user's scroll position and focused
+    // checkbox with it. The counts are part of the signature, so a real change
+    // still redraws.
+    const signature = JSON.stringify([visible, selected]);
+    if (list.dataset.signature === signature) {
+      dd.classList.toggle('has-selection', selected.length > 0);
+      $('.chip-count', dd).textContent = selected.length;
+      return;
+    }
+    list.dataset.signature = signature;
 
     list.innerHTML = visible.length
       ? visible.map((i) => `
@@ -591,8 +619,8 @@ function renderAtRiskTip() {
     is worse &mdash; running out of inodes fails writes exactly like a full disk.
     <br><br>
     Volumes with no usage data (<code>unmounted</code>, <code>unreported</code>,
-    <code>pending</code>, <code>block</code>) are never shown here, because there is
-    nothing to judge them on.`;
+    <code>pending</code>, <code>block</code>, <code>error</code>) are never shown here,
+    because there is nothing to judge them on.`;
 }
 
 /* ── Detail drawer ──────────────────────────────────────────── */

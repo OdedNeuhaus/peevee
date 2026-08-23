@@ -127,6 +127,29 @@ func TestUnreportedIsCountedSeparatelyFromUnmounted(t *testing.T) {
 	}
 }
 
+// Finding 3. A claim we could not read is neither idle nor unmeasured by its
+// driver. Without a bucket of its own, a fleet-wide nodes/proxy denial showed
+// up as claims quietly missing from every headline number.
+func TestUnreadableClaimsAreCountedSeparately(t *testing.T) {
+	st := New()
+	st.Put(model.Snapshot{GeneratedAt: time.Now(), Volumes: []model.Volume{
+		{Cluster: "c1", Namespace: "a", Name: "denied", Status: model.StatusError,
+			Message: "node n1 could not be scraped: not authorised", RequestedBytes: 1000},
+		{Cluster: "c1", Namespace: "a", Name: "orphan", Status: model.StatusUnmounted},
+	}})
+	res := st.Query(Query{WarnThreshold: 75, CritThreshold: 90})
+
+	if res.Totals.Error != 1 {
+		t.Errorf("error = %d, want 1", res.Totals.Error)
+	}
+	if res.Totals.Unmounted != 1 || res.Totals.Unreported != 0 {
+		t.Errorf("an unreadable claim leaked into another bucket: %+v", res.Totals)
+	}
+	if res.Totals.UsedBytes != 0 {
+		t.Errorf("a claim with no data contributed usage: %d", res.Totals.UsedBytes)
+	}
+}
+
 // Inode exhaustion fails writes just like a full disk, so it must raise
 // severity on its own even when there is plenty of space.
 // Finding 2. A cluster that fails to scrape contributes no volumes, so every

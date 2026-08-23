@@ -1,6 +1,8 @@
 package collector
 
 import (
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -9,8 +11,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sversion "k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/OdedNeuhaus/peevee/internal/cluster"
+	"github.com/OdedNeuhaus/peevee/internal/config"
 	"github.com/OdedNeuhaus/peevee/internal/model"
 )
 
@@ -279,4 +285,51 @@ func TestDriverIsNotConvictedWhileAnyOfItsClaimsAreUnknown(t *testing.T) {
 	if vols[0].Message != "generic" {
 		t.Errorf("driver convicted while part of the fleet was unreachable: %q", vols[0].Message)
 	}
+}
+
+// Finding 9. The Kubernetes version is display-only and changes about as often
+// as a cluster is upgraded, so asking every cycle bought nothing but a round
+// trip per cluster per minute.
+func TestServerVersionIsCachedBetweenCycles(t *testing.T) {
+	fake := &countingDiscovery{version: "v1.29.4"}
+	c := New(nil, config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cl := &cluster.Cluster{Name: "prod", Client: fake}
+	now := time.Now()
+
+	for i := 0; i < 5; i++ {
+		if got := c.serverVersion(cl, now.Add(time.Duration(i)*time.Minute)); got != "v1.29.4" {
+			t.Fatalf("version = %q", got)
+		}
+	}
+	if fake.calls != 1 {
+		t.Errorf("asked the API server %d times in 5 cycles, want 1", fake.calls)
+	}
+
+	// Past the TTL it refreshes, so an upgraded cluster corrects itself.
+	c.serverVersion(cl, now.Add(versionTTL+time.Minute))
+	if fake.calls != 2 {
+		t.Errorf("calls = %d after the TTL expired, want 2", fake.calls)
+	}
+}
+
+// countingDiscovery is a client that only knows how to answer ServerVersion,
+// and counts how often it is asked.
+type countingDiscovery struct {
+	kubernetes.Interface
+	version string
+	calls   int
+}
+
+func (c *countingDiscovery) Discovery() discovery.DiscoveryInterface {
+	return &countingVersion{parent: c}
+}
+
+type countingVersion struct {
+	discovery.DiscoveryInterface
+	parent *countingDiscovery
+}
+
+func (c *countingVersion) ServerVersion() (*k8sversion.Info, error) {
+	c.parent.calls++
+	return &k8sversion.Info{GitVersion: c.parent.version}, nil
 }

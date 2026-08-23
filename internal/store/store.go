@@ -378,6 +378,8 @@ func computeTotals(rows []Row) model.Totals {
 				t.Unmounted++
 			case model.StatusUnreported:
 				t.Unreported++
+			case model.StatusError:
+				t.Error++
 			}
 			continue
 		}

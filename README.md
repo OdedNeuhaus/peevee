@@ -153,7 +153,7 @@ The chart pulls a published multi-arch image (`linux/amd64`, `linux/arm64`);
 nothing to build:
 
 ```text
-ghcr.io/odedneuhaus/peevee:0.1.2
+ghcr.io/odedneuhaus/peevee:0.1.3
 ```
 
 ---
@@ -235,8 +235,10 @@ kubelet:
 ```
 
 Without `nodes/proxy`, Peevee still discovers every claim — but cannot tell how
-full any of them are: every volume reports `error`, naming the node and the
-denied call.
+full any of them are. Every claim a pod is holding reports `error`, naming its
+node and the denied call; claims nobody mounts, and claims still waiting for a
+volume, keep their own `unmounted` and `pending` statuses, because the missing
+permission tells us nothing new about those.
 
 > `nodes/proxy` grants broader access to kubelet APIs than an ordinary read-only
 > role. Treat Peevee's credentials accordingly, and prefer a dedicated

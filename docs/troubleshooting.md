@@ -109,9 +109,12 @@ percentage is of the host disk, not of the claim's request.
 History is in memory and is lost on restart; roughly 90 minutes are kept. Mimir
 is the durable store — see [metrics.md](metrics.md) for remote write.
 
-## Everything reports `error` in a whole cluster
+## Every mounted claim reports `error` in a whole cluster
 
 Almost always missing `nodes/proxy`. Peevee lists every claim it discovers from
 the API server, but without the kubelet proxy it can never attach usage to any
-of them. Every claim names its node and the denied call, and the cluster panel
-lists the failing nodes. Verify with the `kubectl get --raw` command above.
+of them. Each of those claims names its node and the denied call, and the
+cluster panel lists the failing nodes. Claims nobody mounts stay `unmounted` and
+unbound ones stay `pending` — the missing permission says nothing about them, so
+expect a mix rather than one uniform status. Verify with the `kubectl get --raw`
+command above.

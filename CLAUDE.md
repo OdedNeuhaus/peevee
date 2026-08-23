@@ -117,6 +117,11 @@ revisiting this with the user.
   store. A cluster that fails to scrape contributes no volumes, so its claims
   look deleted — `store.Put` must not prune history for a cluster listed in
   `snap.Errors`, or one blip costs every sparkline it owns.
+- **List calls use `fromCache` (`ResourceVersion: "0"`).** A cluster-wide pod
+  list is the most expensive read an API server serves, and peevee does four of
+  them per cluster per minute. The watch cache admits sub-second staleness
+  against kubelet stats that are already a minute old. Do not "fix" this back to
+  a quorum read.
 - **Naming a silent driver is a claim about someone else's software.** Kubelet
   publishes stats once a minute, so a fresh mount is silent for innocent
   reasons, and a claim on an unreachable node is not evidence at all. Both count
@@ -175,10 +180,14 @@ provider. Revisit invariant 7 if admin roles arrive.
 depends on (1) or a small local store.
 
 ### 6. Scale hardening for 10k+ claims
-The table now renders one page at a time (`limit`/`offset`, 50 by default), so
-the DOM is bounded. What is left: `store.Query` still copies and sorts the whole
-snapshot on every request, including once per connected browser per collection.
-→ `internal/store/store.go`.
+The table renders one page at a time (`limit`/`offset`, 50 by default), the four
+per-cycle LISTs are served from the API server's watch cache (`fromCache`), and
+facet dropdowns only redraw when their contents change. What is left:
+`store.Query` still copies and sorts the whole snapshot on every request,
+including once per connected browser per collection, and decorates every matched
+row before the page slice throws all but 50 away. Informers would remove the
+LISTs altogether.
+→ `internal/store/store.go`, `internal/collector/collector.go`.
 
 ### 7. StorageClass and backend-pool capacity
 Per-claim usage misses the pool filling up underneath. Trident and PowerFlex

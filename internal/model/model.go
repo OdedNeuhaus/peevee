@@ -103,12 +103,17 @@ type Snapshot struct {
 
 // Totals is the aggregate shown in the UI header tiles.
 type Totals struct {
-	Clusters       int     `json:"clusters"`
-	Namespaces     int     `json:"namespaces"`
-	Volumes        int     `json:"volumes"`
-	WithStats      int     `json:"withStats"`
-	Unmounted      int     `json:"unmounted"`
-	Unreported     int     `json:"unreported"`
+	Clusters   int `json:"clusters"`
+	Namespaces int `json:"namespaces"`
+	Volumes    int `json:"volumes"`
+	WithStats  int `json:"withStats"`
+	Unmounted  int `json:"unmounted"`
+	Unreported int `json:"unreported"`
+	// Error counts claims whose node or cluster could not be read at all. They
+	// are not a storage problem and not an idle claim; without a bucket of
+	// their own a fleet-wide RBAC denial showed up only as claims quietly
+	// missing from every other number.
+	Error          int     `json:"error"`
 	Warning        int     `json:"warning"`
 	Critical       int     `json:"critical"`
 	CapacityBytes  int64   `json:"capacityBytes"`

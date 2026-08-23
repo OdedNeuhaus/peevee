@@ -26,11 +26,55 @@ type Collector struct {
 	pool *cluster.Pool
 	cfg  config.Config
 	log  *slog.Logger
+
+	// versions caches each cluster's Kubernetes version. It is display-only and
+	// changes about as often as a cluster is upgraded, so asking every minute
+	// bought nothing but a round trip per cluster per cycle.
+	versionsMu sync.Mutex
+	versions   map[string]cachedVersion
 }
 
-func New(pool *cluster.Pool, cfg config.Config, log *slog.Logger) *Collector {
-	return &Collector{pool: pool, cfg: cfg, log: log}
+type cachedVersion struct {
+	value string
+	at    time.Time
 }
+
+// versionTTL is short enough that an upgraded cluster corrects itself within
+// the hour, long enough that the call stops mattering.
+const versionTTL = 30 * time.Minute
+
+func New(pool *cluster.Pool, cfg config.Config, log *slog.Logger) *Collector {
+	return &Collector{pool: pool, cfg: cfg, log: log, versions: map[string]cachedVersion{}}
+}
+
+// serverVersion returns the cached Kubernetes version, refreshing it when stale.
+func (c *Collector) serverVersion(cl *cluster.Cluster, now time.Time) string {
+	c.versionsMu.Lock()
+	cached, ok := c.versions[cl.Name]
+	c.versionsMu.Unlock()
+	if ok && now.Sub(cached.at) < versionTTL {
+		return cached.value
+	}
+
+	v, err := cl.Client.Discovery().ServerVersion()
+	if err != nil {
+		// Keep whatever we had: a failed version lookup is not worth blanking a
+		// field the operator uses to recognise the cluster.
+		return cached.value
+	}
+
+	c.versionsMu.Lock()
+	c.versions[cl.Name] = cachedVersion{value: v.GitVersion, at: now}
+	c.versionsMu.Unlock()
+	return v.GitVersion
+}
+
+// fromCache asks the API server to answer from its watch cache instead of
+// reading etcd at quorum. A cluster-wide pod list is the most expensive read an
+// API server serves, and peevee repeats all four of these every cycle for every
+// cluster. The staleness this admits is a fraction of a second, against kubelet
+// statistics that are already up to a minute old.
+var fromCache = metav1.ListOptions{ResourceVersion: "0"}
 
 // Collect scrapes every cluster concurrently and returns a merged snapshot.
 // A cluster that fails is recorded in Snapshot.Errors; the rest still report.
@@ -114,11 +158,9 @@ func (c *Collector) Collect(ctx context.Context) model.Snapshot {
 
 // collectCluster gathers inventory and usage for one cluster.
 func (c *Collector) collectCluster(ctx context.Context, cl *cluster.Cluster, health *cluster.Health) ([]model.Volume, error) {
-	if v, err := cl.Client.Discovery().ServerVersion(); err == nil {
-		health.Version = v.GitVersion
-	}
+	health.Version = c.serverVersion(cl, time.Now())
 
-	pvcList, err := cl.Client.CoreV1().PersistentVolumeClaims(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	pvcList, err := cl.Client.CoreV1().PersistentVolumeClaims(metav1.NamespaceAll).List(ctx, fromCache)
 	if err != nil {
 		return nil, fmt.Errorf("list persistentvolumeclaims: %w", err)
 	}
@@ -126,7 +168,7 @@ func (c *Collector) collectCluster(ctx context.Context, cl *cluster.Cluster, hea
 	// PVs give us the provisioner, which is the only reliable way to attribute a
 	// volume to its storage backend when several classes share a driver.
 	provisioners := map[string]string{}
-	if pvList, err := cl.Client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{}); err != nil {
+	if pvList, err := cl.Client.CoreV1().PersistentVolumes().List(ctx, fromCache); err != nil {
 		c.log.Warn("list persistentvolumes failed; provisioner will be blank", "cluster", cl.Name, "error", err)
 	} else {
 		for i := range pvList.Items {
@@ -135,13 +177,13 @@ func (c *Collector) collectCluster(ctx context.Context, cl *cluster.Cluster, hea
 		}
 	}
 
-	pods, err := cl.Client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	pods, err := cl.Client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, fromCache)
 	if err != nil {
 		return nil, fmt.Errorf("list pods: %w", err)
 	}
 	mounts := indexMounts(pods.Items)
 
-	nodes, err := cl.Client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	nodes, err := cl.Client.CoreV1().Nodes().List(ctx, fromCache)
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
