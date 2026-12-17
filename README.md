@@ -15,6 +15,11 @@
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-B07C42"></a>
 </p>
 
+<p align="center">
+  Featured in <a href="https://www.linkedin.com/posts/kubernetes-architect_peevee-shows-actual-pvc-disk-usage-across-activity-7537192242545963008-IFhW"><strong>Kube Architect</strong></a> &middot;
+  <a href="https://kube.today/issues/214"><strong>Learn Kubernetes Weekly #214</strong></a>
+</p>
+
 ---
 
 <img width="1885" height="959" alt="image" src="https://github.com/user-attachments/assets/4f6975f9-4436-4b01-9a11-4897c83ec27a" />
